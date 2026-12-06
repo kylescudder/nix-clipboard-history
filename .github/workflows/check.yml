@@ -19,8 +19,13 @@ jobs:
       - run: nix develop --command bash tests/run-gtk-smoke.sh
       - run: nix build
       - run: nix develop --command env PYTHONPATH=. python tests/wayland_smoke.py --package ./result
+      - name: Verify no runtime scenario was skipped or lost
+        if: always()
+        run: nix develop --command python tests/verify_results.py e2e gtk wayland
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: gtk-screenshot
-          path: artifacts/clipboard*.png
+          path: |
+            artifacts/clipboard*.png
+            artifacts/e2e/

@@ -81,7 +81,8 @@ python3Packages.buildPythonApplication {
 
   checkPhase = ''
     runHook preCheck
-    python -m unittest discover -s tests -v
+    python tests/verify_results.py static
+    python tests/verify_results.py unit
     runHook postCheck
   '';
   pythonImportsCheck = [ "nix_clipboard_history" ];

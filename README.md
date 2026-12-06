@@ -80,6 +80,25 @@ capture and the layer-shell popup under headless Sway, replace the final line wi
 `--command env PYTHONPATH=. python tests/wayland_smoke.py`. Automatic paste into
 your apps still needs a live Hyprland session.
 
+`tests/journey_smoke.py` runs everyday journeys through the real `daemon` and
+`show --copy-only` commands, using keyboard input under headless Sway:
+
+- search and copy an older item;
+- pin and delete, then restart the capture service;
+- live refresh while the popup is open;
+- copy failure and retry;
+- a crashed watcher.
+
+Run it the same way as `wayland_smoke.py`. Inside Docker, first run
+`mkdir -p artifacts/e2e && chmod 777 artifacts artifacts/e2e`, because the
+compositor tests run as an unprivileged user.
+
+Tests can't silently disappear. `python3 tests/verify_results.py unit` fails on any
+skipped test, or if fewer tests run than its floor. `static` rejects committed skip
+markers. `e2e journey`, `e2e wayland` and `e2e gtk` fail unless every listed
+runtime scenario recorded a pass in `artifacts/e2e/`. If you add or remove a test,
+update the floor or the scenario list in the same change.
+
 ## Home Manager
 
 Add this project to your configuration's flake inputs. Until your changes are

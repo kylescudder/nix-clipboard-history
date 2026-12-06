@@ -8,25 +8,19 @@ import argparse
 import base64
 import json
 import os
-import shlex
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
+
+from results import record, reset
+from sway_harness import stop, sway_session, wait_for
 
 from nix_clipboard_history.store import Store
 from nix_clipboard_history.wayland import copy
 
-
-def wait_for(check, description, timeout=10):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if check():
-            return
-        time.sleep(0.05)
-    raise AssertionError(f"Timed out waiting for {description}")
+SUITE = "wayland"
 
 
 def check_offer(store, root, name, offers, expected):
@@ -65,7 +59,7 @@ def check_offer(store, root, name, offers, expected):
             else:
                 assert len(entries) == 1, f"{name}: one offer produced {entries}"
                 assert store.get(entries[0].id) == expected, (name, entries)
-            print(f"MIME regression passed: {name}")
+            record(SUITE, f"offer:{name}")
         except BaseException:
             log.seek(0)
             print(log.read(), file=sys.stderr)
@@ -76,81 +70,11 @@ def check_offer(store, root, name, offers, expected):
 
 
 def main(package=None):
-    # Sway refuses to run as root. A container can safely drop privileges for this test.
-    if os.getuid() == 0:
-        os.setgroups([])
-        os.setgid(65534)
-        os.setuid(65534)
-    with tempfile.TemporaryDirectory(prefix="clipboard-wayland-") as directory:
-        root = Path(directory)
-        os.environ.update(
-            {
-                "HOME": directory,
-                "TMPDIR": directory,
-                "XDG_RUNTIME_DIR": directory,
-                "XDG_DATA_HOME": str(root / "data"),
-                "XDG_CONFIG_HOME": str(root / "config"),
-                "WLR_BACKENDS": "headless",
-                "WLR_RENDERER": "pixman",
-                "WLR_HEADLESS_OUTPUTS": "2",
-                "GDK_BACKEND": "wayland",
-                "GSK_RENDERER": "cairo",
-                "GTK_A11Y": "none",
-            }
-        )
-        os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
-        os.environ.pop("WAYLAND_DISPLAY", None)
-        subprocess.run(["bash", "native/build.sh", str(root / "native")], check=True)
-        os.environ["NIX_CLIPBOARD_WATCHER"] = str(root / "native/nix-clipboard-history-watch")
-        configuration = root / "sway.conf"
-        configuration.write_text(
-            "seat seat0 fallback true\nxwayland disable\n"
-            "output HEADLESS-1 mode 1280x800 pos 0 0\n"
-            "output HEADLESS-2 mode 1280x800 pos 1280 0\n"
-            'for_window [title="Clipboard paste target"] floating enable\n'
-        )
-        log = (root / "sway.log").open("w+")
-        compositor = subprocess.Popen(
-            ["sway", "--unsupported-gpu", "--config", str(configuration)], stdout=log, stderr=log
-        )
+    with sway_session("clipboard-wayland-") as root:
+        reset(SUITE)
+        directory = str(root)
         daemon = None
-        pointer = None
         try:
-            wait_for(lambda: list(root.glob("wayland-*")), "Wayland socket")
-            socket = next(p for p in root.glob("wayland-*") if not p.name.endswith(".lock"))
-            os.environ["WAYLAND_DISPLAY"] = socket.name
-            wait_for(lambda: list(root.glob("sway-ipc*.sock")), "Sway IPC socket")
-            os.environ["SWAYSOCK"] = str(next(root.glob("sway-ipc*.sock")))
-            # One-shot virtual devices disappear before GTK can bind wl_pointer.
-            # Keep a device connected while real wlrctl clicks drive the popup.
-            protocol = os.environ["WLR_POINTER_PROTOCOL"]
-            for action, filename in (
-                ("client-header", "pointer-client.h"),
-                ("private-code", "pointer.c"),
-            ):
-                subprocess.run(
-                    ["wayland-scanner", action, protocol, str(root / filename)], check=True
-                )
-            flags = shlex.split(
-                subprocess.check_output(
-                    ["pkg-config", "--cflags", "--libs", "wayland-client"], text=True
-                )
-            )
-            subprocess.run(
-                [
-                    "cc",
-                    "tests/virtual_pointer.c",
-                    str(root / "pointer.c"),
-                    "-I",
-                    directory,
-                    *flags,
-                    "-o",
-                    str(root / "pointer"),
-                ],
-                check=True,
-            )
-            pointer = subprocess.Popen([str(root / "pointer"), str(root / "pointer-ready")])
-            wait_for(lambda: (root / "pointer-ready").exists(), "persistent pointer")
             daemon_command = [sys.executable, "-m", "nix_clipboard_history", "daemon"]
             daemon_options = {}
             if package:
@@ -173,9 +97,11 @@ def main(package=None):
                     ["wl-paste", "--no-newline"], capture_output=True, check=True, timeout=3
                 )
                 assert paste_result.stdout == text
+                record(SUITE, "text-capture-and-ownership")
                 copy(text, "text/plain;charset=utf-8")
                 time.sleep(0.2)
                 assert len(store.list()) == 1, "Repeated selection should be deduplicated"
+                record(SUITE, "repeated-copy-deduplicated")
                 image = base64.b64decode(
                     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
                 )
@@ -186,6 +112,7 @@ def main(package=None):
                     ["wl-paste", "--type", "image/png"], capture_output=True, check=True, timeout=3
                 )
                 assert paste_result.stdout == image
+                record(SUITE, "image-capture-and-ownership")
                 # Sensitive copies must never appear in the database.
                 subprocess.run(
                     ["wl-copy", "--sensitive"],
@@ -197,13 +124,16 @@ def main(package=None):
                 )
                 time.sleep(0.2)
                 assert not store.list("must not be saved")
+                record(SUITE, "sensitive-copy-not-stored")
                 store.set_paused(True)
                 copy(b"paused secret", "text/plain")
                 time.sleep(0.2)
                 assert not store.list("paused secret")
+                record(SUITE, "paused-copy-not-stored")
                 store.set_paused(False)
                 copy(b"resumed", "text/plain")
                 wait_for(lambda: bool(store.list("resumed")), "resume capture")
+                record(SUITE, "resumed-capture")
                 popup = subprocess.run(
                     [sys.executable, "tests/layer_smoke.py"], capture_output=True, timeout=10
                 )
@@ -215,6 +145,7 @@ def main(package=None):
                     ).stdout
                     == b"resumed"
                 )
+                record(SUITE, "layer-shell-popup-copy")
                 store.set_paused(False)
                 svg = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
                 check_offer(
@@ -296,6 +227,7 @@ def main(package=None):
                         regression.stdout.decode() + regression.stderr.decode()
                     )
                     print(regression.stdout.decode().strip())
+                    record(SUITE, f"popup:{mode}")
                 duplicate = subprocess.run(
                     daemon_command,
                     capture_output=True,
@@ -303,9 +235,11 @@ def main(package=None):
                     **daemon_options,
                 )
                 assert duplicate.returncode == 1 and b"already running" in duplicate.stderr
+                record(SUITE, "duplicate-daemon-refused")
                 daemon.send_signal(signal.SIGTERM)
                 assert daemon.wait(timeout=5) == 0
                 assert not store.daemon_running()
+                record(SUITE, "daemon-sigterm-shutdown")
                 copy(b"capture failure regression", "text/plain")
                 failed_capture = subprocess.run(
                     [
@@ -321,6 +255,7 @@ def main(package=None):
                 )
                 assert failed_capture.returncode == 1, failed_capture.stderr
                 assert b"capture command exited with status 23" in failed_capture.stderr
+                record(SUITE, "watcher-capture-failure-reported")
                 store.set_paused(False)
                 settings = root / "config/nix-clipboard-history/config.json"
                 settings.parent.mkdir(parents=True, exist_ok=True)
@@ -341,24 +276,13 @@ def main(package=None):
                 check_offer(store, root, "images-disabled-image-only", [("image/png", image)], None)
                 daemon.send_signal(signal.SIGTERM)
                 assert daemon.wait(timeout=5) == 0 and not store.daemon_running()
+                record(SUITE, "text-only-daemon-shutdown")
             print(
                 "Wayland smoke passed: real text/image capture, ownership, sensitive hints, "
                 "pause/resume, deduplication, and daemon shutdown."
             )
-        except BaseException:
-            log.seek(0)
-            print(log.read(), file=sys.stderr)
-            raise
         finally:
-            for process in (daemon, pointer, compositor):
-                if process is not None and process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-            log.close()
+            stop(daemon)
 
 
 if __name__ == "__main__":

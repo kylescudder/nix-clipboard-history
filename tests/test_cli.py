@@ -125,6 +125,40 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.cli("clear", "--yes").returncode, 0)
         self.assertEqual(json.loads(self.cli("status").stdout)["items"], 0)
 
+    def capture_from_window(self, app_class, data):
+        """Capture while a fake hyprctl reports `app_class` as the focused window."""
+        bin_dir = Path(self.temp.name) / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        hyprctl = bin_dir / "hyprctl"
+        window = json.dumps({"address": "0x1234", "class": app_class})
+        hyprctl.write_text(f"#!/bin/sh\nprintf '%s' '{window}'\n")
+        hyprctl.chmod(0o755)
+        return self.cli(
+            "capture",
+            data=data,
+            HYPRLAND_INSTANCE_SIGNATURE="test",
+            PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        )
+
+    def write_config(self, settings):
+        directory = Path(self.temp.name) / "nix-clipboard-history"
+        directory.mkdir(exist_ok=True)
+        (directory / "config.json").write_text(json.dumps(settings))
+
+    def test_excluded_apps_are_never_recorded_regardless_of_case(self):
+        self.write_config({"excluded_apps": ["Bitwarden", "com.example.SecretVault"]})
+        for app_class in ("Bitwarden", "bitwarden", "COM.EXAMPLE.SECRETVAULT"):
+            result = self.capture_from_window(app_class, b"copied from a vault")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.cli("list").stdout), [])
+
+    def test_other_apps_are_recorded_with_their_window_class(self):
+        self.write_config({"excluded_apps": ["Bitwarden"]})
+        result = self.capture_from_window("firefox", b"public link")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entries = json.loads(self.cli("list", "firefox").stdout)
+        self.assertEqual([(e["title"], e["source"]) for e in entries], [("public link", "firefox")])
+
     def test_nonexistent_id_has_readable_error(self):
         result = self.cli("copy", "999")
         self.assertEqual(result.returncode, 1)
