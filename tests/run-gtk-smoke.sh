@@ -7,8 +7,11 @@ export GDK_BACKEND=x11
 export GSK_RENDERER=cairo
 export GTK_A11Y=none
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+results_dir=${E2E_RESULTS_DIR:-$PWD/artifacts/e2e}
+mkdir -p "$results_dir"
+: >"$results_dir/results-gtk.jsonl"
 
-for appearance in default light compact custom invalid; do
+for appearance in default light compact custom invalid empty; do
   export XDG_DATA_HOME="$test_dir/$appearance/data"
   export XDG_CONFIG_HOME="$test_dir/$appearance/config"
   export GTK_SMOKE_APPEARANCE="$appearance"

@@ -7,19 +7,29 @@ jobs:
   e2e:
     name: E2E tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Run application integration checks
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: experimental-features = nix-command flakes
+      # The package's check phase rejects skip markers and enforces the unit-test floor.
+      - name: Build the package and run unit tests
+        run: nix build --print-build-logs
+      - name: Run user journeys against the installed package
         run: |
           set -o pipefail
-          mkdir -p artifacts/e2e-ci
-          { python3 -m unittest discover -s tests -p test_cli.py -v; } 2>&1 | tee artifacts/e2e-ci/run.log
+          mkdir -p artifacts/e2e
+          nix develop --command env PYTHONPATH=. python tests/journey_smoke.py --package ./result \
+            2>&1 | tee artifacts/e2e/run.log
+      - name: Verify every journey ran and passed
+        if: always()
+        run: nix develop --command python tests/verify_results.py e2e journey
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: e2e-evidence
-          path: artifacts/e2e-ci/
+          path: artifacts/e2e/
           retention-days: 7

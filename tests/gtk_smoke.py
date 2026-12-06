@@ -20,11 +20,14 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk
+from results import record
 
 from nix_clipboard_history.config import Appearance, Config
 from nix_clipboard_history.gui import run
 from nix_clipboard_history.store import Store
 from nix_clipboard_history.theme import custom_css_path, stylesheet
+
+SUITE = "gtk"
 
 case = os.environ.get("GTK_SMOKE_APPEARANCE", "default")
 appearance = {
@@ -41,6 +44,7 @@ appearance = {
     ),
     "custom": Appearance(),
     "invalid": Appearance(),
+    "empty": Appearance(),
 }[case]
 config = Config(appearance=appearance)
 if case in ("custom", "invalid"):
@@ -58,24 +62,28 @@ snippet = b"""programs.nix-clipboard-history = {
     auto_paste = true;
   };
 };"""
-with Store(config=config) as store:
-    pinned = store.add(snippet, "text", "kitty")
-    store.pin(pinned)
-    store.add(b"https://search.nixos.org/packages", "text", "firefox")
-    store.add(b"nix develop --command python -m unittest discover -s tests", "text", "kitty")
-    store.add(
+fixtures = [
+    (b"https://search.nixos.org/packages", "text", "firefox"),
+    (b"nix develop --command python -m unittest discover -s tests", "text", "kitty"),
+    (
         b"Design notes\n\nKeep it fast. Keep it quiet. Make the keyboard feel at home.",
         "text",
         "obsidian",
-    )
-    store.add(b"hello@example.com", "text", "firefox")
-    store.add(
+    ),
+    (b"hello@example.com", "text", "firefox"),
+    (
         base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
         ),
         "image",
         "firefox",
-    )
+    ),
+]
+if case != "empty":
+    with Store(config=config) as store:
+        store.pin(store.add(snippet, "text", "kitty"))
+        for data, kind, source in fixtures:
+            store.add(data, kind, source)
 
 errors = []
 copies = []
@@ -128,6 +136,12 @@ def initial():
     assert popup.preview_stack.get_visible_child_name() == "image"
     assert popup.picture.get_paintable() is not None
     popup.tabs[0].set_active(True)
+    # Left from the first category wraps to Pinned, and Right wraps back.
+    popup.key_pressed(None, Gdk.KEY_Left, 0, 0)
+    assert popup.tabs[3].get_active() and popup.kind == "pinned"
+    assert [entry.pinned for entry in popup.entries] == [True]
+    popup.key_pressed(None, Gdk.KEY_Right, 0, 0)
+    assert popup.tabs[0].get_active() and len(popup.entries) == 6
     popup.search.set_text("keyboard home")
 
 
@@ -169,18 +183,38 @@ def capture():
     assert not popup.store.paused
     popup.clear_history()
     assert popup.clear_armed
+    # The first Escape only cancels the pending clear; the popup stays open.
+    popup.key_pressed(None, Gdk.KEY_Escape, 0, 0)
+    assert not popup.clear_armed and not popup.closed
     assert len(popup.entries) == 6
+    popup.clear_history()
+    assert popup.clear_armed
     popup.clear_history()
     assert len(popup.entries) == 1 and popup.current().pinned
     popup.activate(copy_only=True)
 
 
-steps = iter([initial, search_found, search_empty, capture])
+def first_run():
+    popup = window()
+    assert not popup.entries
+    assert popup.stack.get_visible_child_name() == "empty"
+    assert popup.empty_title.get_text() == "Your clipboard starts here"
+    assert not popup.paste_button.get_sensitive()
+    # Enter and copy-only do nothing without an item.
+    popup.activate()
+    popup.activate(copy_only=True)
+    assert not popup.busy and not popup.closed
+    Gio.Application.get_default().quit()
+
+
+steps = iter([first_run] if case == "empty" else [initial, search_found, search_empty, capture])
 
 
 def advance():
     try:
-        next(steps)()
+        step = next(steps)
+        step()
+        record(SUITE, f"{case}:{step.__name__}")
     except StopIteration:
         return False
     except BaseException:
@@ -207,5 +241,9 @@ if errors:
     print("\n".join(errors), file=sys.stderr)
     raise SystemExit(1)
 assert result == 0
-assert copies == [(snippet, "text/plain;charset=utf-8")]
-print(f"GTK smoke passed ({case}): styles, navigation, search, filters, preview, pins, copy.")
+if case == "empty":
+    assert copies == []
+else:
+    assert copies == [(snippet, "text/plain;charset=utf-8")]
+    record(SUITE, f"{case}:copy")
+print(f"GTK smoke passed ({case}).")
